@@ -1,0 +1,322 @@
+---
+title: "AEML Assignment"
+author: "T Mpande"
+date: "2025-05-21"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Loading necessary libraries
+```{r,warning=FALSE,results='hide',message=FALSE}
+# 1. Load ETH intraday data file and create xts object
+
+rm(list = ls())
+library(highfrequency)
+library(xts)
+library(readr)
+```
+# Question 1
+```{r}
+# Loading the dataset 
+df <- read_delim("TY_Matteo.TXT", delim = ",", col_types = cols())
+
+# Combining DATE and TIME into POSIXct datetime
+df$datetime <- as.POSIXct(paste(df$DATE, df$TIME), format = "%d/%m/%Y %H:%M:%S")
+
+# Creating xts object using CLOSE prices
+data_xts <- xts(x = df$CLOSE, order.by = df$datetime)
+
+# Aggregating to 5-minute frequency
+data_5min <- aggregateTS(data_xts, FUN = "previoustick", alignBy = "minutes", alignPeriod = 5)
+
+# Dropping weekends
+is_weekend <- (as.POSIXlt(index(data_5min))$wday %in% c(0, 6))
+data_5min <- data_5min[!is_weekend]
+
+```
+# Question 2 : Realized Volatility Estimators
+```{r}
+# Classical estimator (Andersen & Bollerslev)
+rv_classical <- rCov(data_5min, makeReturns = TRUE)
+
+# Two-Time-Scale estimator
+rv_tts <- apply.daily(data_5min, rTSCov, cor = FALSE, K = 5, J = 1)
+
+# Bartlett Kernel
+rv_kernel_bartlett <- rKernelCov(data_5min, makeReturns = TRUE, kernelType = 1, kernelParam = 10)
+```
+# Question 3: Realized Range Estimator
+```{r}
+# 3.Realized Range Estimator (coded manually)
+
+realized_range <- function(prices_xts) {
+  apply.daily(prices_xts, function(x) {
+    (log(max(x)) - log(min(x)))^2 * (pi / 6)
+  })
+}
+rv_range <- realized_range(data_5min)
+View(rv_range)
+
+```
+# Question 4: Standardized daily returns and normality test
+```{r,warning=FALSE,results='hide',message=FALSE}
+# Aggregating to daily prices
+daily_price <- aggregateTS(data_5min, FUN = "previoustick", alignBy = "days", alignPeriod = 1)
+
+# Computing daily log returns
+daily_returns <- diff(log(daily_price))[-1]
+
+# Removing holidays by filtering out RV = 0
+valid_days <- which(rv_classical[-1] != 0)
+rv_valid <- rv_classical[valid_days]
+returns_valid <- daily_returns[valid_days]
+
+# Standardizing returns
+std_returns <- as.numeric(returns_valid) / sqrt(as.numeric(rv_valid))
+
+# Data cleaning 
+std_returns_clean <- std_returns[is.finite(std_returns) & !is.na(std_returns)]
+
+# Check if we have enough observations for testing
+if(length(std_returns_clean) < 4) {
+  stop("Insufficient non-NA, finite observations for normality testing (need at least 4)")
+}
+
+# Check if all values are identical (would make JB test fail)
+if(length(unique(std_returns_clean)) == 1) {
+  stop("All standardized returns are identical - cannot test normality")
+}
+
+# Normality visualization
+library(ggpubr)
+library(ggplot2)
+
+# QQ-plot
+ggqqplot(std_returns_clean) +
+  ggtitle("Q-Q Plot of Standardized Returns") +
+  theme_minimal()
+
+# Histogram with normal curve
+ggplot(data = data.frame(std_returns_clean), aes(x = std_returns_clean)) +
+  geom_histogram(aes(y = ..density..), bins = 30, fill = "lightblue", color = "black") +
+  stat_function(fun = dnorm, 
+                args = list(mean = mean(std_returns_clean), 
+                           sd = sd(std_returns_clean)),
+                col = "red", lwd = 1.2) +
+  labs(title = "Histogram of Standardized Returns with Normal Curve",
+       x = "Standardized Return", y = "Density") +
+  theme_minimal()
+
+# Normality tests with error handling
+library(tseries)
+
+# Performing Jarque-Bera test with tryCatch to handle potential errors, via NA p-value
+jb_test <- tryCatch({
+  jarque.bera.test(std_returns_clean)
+}, error = function(e) {
+  message("Jarque-Bera test failed with error: ", e$message)
+  return(NULL)
+})
+
+if(!is.null(jb_test)) {
+  print(jb_test)
+} else {
+  message("Attempting Shapiro-Wilk test as alternative...")
+  if(length(std_returns_clean) < 5000) {
+    print(shapiro.test(std_returns_clean))
+  } else {
+    message("Sample size too large for Shapiro-Wilk test. Consider Anderson-Darling test instead.")
+    library(nortest)
+    print(ad.test(std_returns_clean))
+  }
+}
+
+
+```
+# Enhanced Question 5
+```{r,warning=FALSE,results='hide',message=FALSE}
+freqs <- c(5, 10, 20, 30, 40, 50, 60)
+variances <- sapply(freqs, function(f) {
+  sampled_xts <- aggregateTS(data_xts, FUN = "previoustick", alignBy = "minutes", alignPeriod = f)
+  rv <- rCov(sampled_xts, makeReturns = TRUE)
+  sd(as.numeric(rv), na.rm = TRUE)
+})
+
+# Creating our plot
+ggplot(data.frame(Frequency = freqs, RV_StdDev = variances), 
+       aes(x = Frequency, y = RV_StdDev)) +
+  geom_line(color = "yellow", size = 1) +          
+  geom_point(size = 3, color = "orange") +         
+  labs(
+    title = "RV Standard Deviation by Sampling Frequency",
+    x = "Sampling Frequency (minutes)",
+    y = "Standard Deviation of RV"
+  ) +
+  theme_bw() +                                      # Clean black-and-white theme
+  theme(
+    plot.title = element_text(hjust = 0.5, size = 14, face = "bold"),
+    axis.title = element_text(size = 12)
+  )
+```
+
+# Question 6:Good and Bad Realized Volatility
+```{r}
+returns_5min <- makeReturns(data_5min)
+
+# Good: positive intraday returns
+good_rv <- apply.daily(returns_5min, function(x) sum(x[x > 0]^2, na.rm = TRUE))
+
+# Bad: negative intraday returns
+bad_rv <- apply.daily(returns_5min, function(x) sum(x[x < 0]^2, na.rm = TRUE))
+
+```
+#  Question 6:enhanced question 6
+```{r,warning=FALSE,results='hide',message=FALSE}
+library(xts)
+library(ggplot2)
+library(gridExtra)  #to help us ] arranging multiple plots
+
+# Calculating 5-minute returns
+returns_5min <- makeReturns(data_5min)
+
+# Calculating  Good and Bad realized variance
+good_rv <- apply.daily(returns_5min, function(x) sum(x[x > 0]^2, na.rm = TRUE))
+bad_rv <- apply.daily(returns_5min, function(x) sum(x[x < 0]^2, na.rm = TRUE))
+
+# Creating a combined data frame for analysis
+volatility_df <- data.frame(
+  Date = index(good_rv),
+  Good_RV = as.numeric(good_rv),
+  Bad_RV = as.numeric(bad_rv),
+  Total_RV = as.numeric(good_rv + bad_rv)
+)
+
+# Calculating ratios
+volatility_df$Good_Ratio <- volatility_df$Good_RV / volatility_df$Total_RV
+volatility_df$Bad_Ratio <- volatility_df$Bad_RV / volatility_df$Total_RV
+
+
+
+
+## Visualization
+# 1. Time series plot of Good vs Bad RV
+p1 <- ggplot(volatility_df, aes(x = Date)) +
+  geom_line(aes(y = Good_RV, color = "Good RV"), size = 0.7) +
+  geom_line(aes(y = Bad_RV, color = "Bad RV"), size = 0.7) +
+  scale_color_manual(values = c("Good RV" = "darkgreen", "Bad RV" = "red")) +
+  labs(title = "Daily Good vs Bad Realized Variance",
+       y = "Realized Variance", x = "Date", color = "Type") +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+# 2. Scatter plot of Good vs Bad RV
+p2 <- ggplot(volatility_df, aes(x = Good_RV, y = Bad_RV)) +
+  geom_point(alpha = 0.6, color = "blue") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  labs(title = "Good vs Bad Realized Variance",
+       x = "Good RV (Positive Returns)", y = "Bad RV (Negative Returns)") +
+  theme_minimal()
+
+# 3. Distribution of ratios
+p3 <- ggplot(volatility_df) +
+  geom_density(aes(x = Good_Ratio, fill = "Good"), alpha = 0.5) +
+  geom_density(aes(x = Bad_Ratio, fill = "Bad"), alpha = 0.5) +
+  scale_fill_manual(values = c("Good" = "darkgreen", "Bad" = "red")) +
+  labs(title = "Distribution of Good/Bad Variance Ratios",
+       x = "Proportion of Total Variance", y = "Density", fill = "Type") +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+# Display all plots together
+grid.arrange(p1, p2, p3, ncol = 1)
+
+## Additional analysis
+# Correlation between Good and Bad RV
+cat("Correlation between Good and Bad RV:", 
+    cor(volatility_df$Good_RV, volatility_df$Bad_RV, use = "complete.obs"), "\n")
+
+# Average proportion of good variance
+cat("Average proportion of good variance:", 
+    mean(volatility_df$Good_Ratio, na.rm = TRUE), "\n")
+```
+# Question 7: HAR Model + Mincer-Zarnowitz Regression
+```{r}
+# Fitting HAR model
+har_model <- HARmodel(rv_classical, periods = c(1, 5, 22))
+
+# Get aligned data using model's time index
+model_dates <- index(fitted(har_model))
+actual_rv <- as.numeric(rv_classical[model_dates])
+pred_rv <- as.numeric(fitted(har_model))
+
+# Verify lengths match
+stopifnot(length(actual_rv) == length(pred_rv))
+
+# Mincer-Zarnowitz regression
+mz_model <- lm(actual_rv ~ pred_rv)
+summary(mz_model)
+
+# Visualization
+plot_data <- data.frame(Actual = actual_rv, Predicted = pred_rv)
+ggplot(plot_data, aes(x = Predicted, y = Actual)) +
+  geom_point(alpha = 0.5) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  geom_smooth(method = "lm", color = "red") +
+  labs(title = "Mincer-Zarnowitz Regression")
+
+```
+# Enhanced Question 7, the model above does not make sense, even this one does not make sense
+```{r}
+
+# 1. Fit HAR model
+har_model <- HARmodel(rv_classical, periods = c(1, 5, 22))
+
+# 2. Get predicted values and their dates
+predicted_rv <- fitted(har_model)
+pred_dates <- index(predicted_rv)
+
+# 3. Aligning actual values using the predicted dates
+actual_rv_aligned <- rv_classical[pred_dates]
+
+# 4. Converting to numeric vectors of equal length
+actual_numeric <- as.numeric(actual_rv_aligned)
+pred_numeric <- as.numeric(predicted_rv)
+
+# 5. Verifing alignment
+if(length(actual_numeric) != length(pred_numeric)) {
+  warning("Length mismatch! Truncating to common length")
+  common_length <- min(length(actual_numeric), length(pred_numeric))
+  actual_numeric <- actual_numeric[1:common_length]
+  pred_numeric <- pred_numeric[1:common_length]
+}
+
+# 6. Mincer-Zarnowitz regression
+mz_model <- lm(actual_numeric ~ pred_numeric)
+summary(mz_model)
+
+# 7. Enhanced visualization with date information
+plot_data <- data.frame(
+  Date = pred_dates[1:length(actual_numeric)],
+  Actual = actual_numeric,
+  Predicted = pred_numeric
+)
+
+ggplot(plot_data, aes(x = Predicted, y = Actual)) +
+  geom_point(alpha = 0.5, color = "steelblue") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  geom_smooth(method = "lm", color = "red") +
+  labs(title = "Mincer-Zarnowitz Regression",
+       subtitle = paste("Period:", min(plot_data$Date), "to", max(plot_data$Date))) +
+  theme_minimal()
+
+# Time series plot to check temporal alignment
+ggplot(plot_data, aes(x = Date)) +
+  geom_line(aes(y = Actual, color = "Actual")) +
+  geom_line(aes(y = Predicted, color = "Predicted")) +
+  scale_color_manual(values = c("Actual" = "black", "Predicted" = "red")) +
+  labs(title = "Actual vs Predicted RV Over Time") +
+  theme_minimal()
+```
